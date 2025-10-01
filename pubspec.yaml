@@ -38,6 +38,7 @@ dependencies:
   provider: ^6.1.5+1
   http: ^1.5.0
   signalr_core: ^1.1.2
+  ffi: ^2.1.4
 
 dev_dependencies:
   flutter_test:

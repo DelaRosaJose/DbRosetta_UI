@@ -1,113 +1,32 @@
-// lib/main.dart
 import 'package:dbrosetta_ui/migration_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-// ... other imports
-import 'package:dbrosetta_ui/services/backend_service.dart';
-import 'package:dbrosetta_ui/services/api_client.dart';
 
-// Global instance of our service that manages the C# process
-final backendService = BackendService();
-
-void main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  try {
-    // Start the backend service before the Flutter UI runs
-    await backendService.start();
-    runApp(const MyApp());
-  } catch (e) {
-    runApp(ErrorApp(errorMessage: e.toString()));
-  }
+void main() {
+  // For the FFI architecture, we don't need any async setup in main.
+  // We can just run the app directly.
+  runApp(const MyApp());
 }
 
-class MyApp extends StatefulWidget {
+class MyApp extends StatelessWidget {
   const MyApp({super.key});
-  @override
-  State<MyApp> createState() => _MyAppState();
-}
-
-class _MyAppState extends State<MyApp> {
-  late final Future<String> _apiUrlFuture;
-
-  @override
-  void initState() {
-    super.initState();
-    _apiUrlFuture = backendService.apiUrl;
-  }
 
   @override
   Widget build(BuildContext context) {
-    return FutureBuilder<String>(
-      future: _apiUrlFuture,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          // While waiting, show a clean loading screen
-          return const MaterialApp(
-            home: Scaffold(
-              body: Center(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    CircularProgressIndicator(),
-                    SizedBox(height: 16),
-                    Text('Starting backend engine...'),
-                  ],
-                ),
-              ),
-            ),
-          );
-        }
-
-        if (snapshot.hasError) {
-          return ErrorApp(errorMessage: snapshot.error.toString());
-        }
-
-        // --- SUCCESS! ---
-        // We have the URL, so we can build the actual application UI
-        if (snapshot.hasData) {
-          final apiClient = ApiClient(apiUrl: snapshot.data!);
-          return ChangeNotifierProvider(
-            create: (context) => MigrationProvider(apiClient: apiClient),
-            child: MaterialApp(
-              title: 'DbRosetta Translator',
-              theme: ThemeData.dark(useMaterial3: true),
-              home: const MigrationScreen(), // Your main UI screen
-            ),
-          );
-        }
-
-        // Default fallback
-        return const ErrorApp(errorMessage: "An unknown error occurred.");
-      },
-    );
-  }
-}
-
-// ... The rest of your code (ErrorApp, MigrationScreen, etc.)
-// A simple widget to display if the backend fails to start
-class ErrorApp extends StatelessWidget {
-  final String errorMessage;
-  const ErrorApp({super.key, required this.errorMessage});
-
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      home: Scaffold(
-        body: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: Text(
-              'Failed to start backend service:\n\n$errorMessage',
-              textAlign: TextAlign.center,
-            ),
-          ),
-        ),
+    return ChangeNotifierProvider(
+      create: (context) => MigrationProvider(),
+      child: MaterialApp(
+        title: 'DbRosetta Universal Translator',
+        theme: ThemeData.dark(useMaterial3: true),
+        debugShowCheckedModeBanner: false,
+        home: const MigrationScreen(),
       ),
     );
   }
 }
 
-// --- MigrationScreen must now be a StatefulWidget to handle shutdown ---
+// MigrationScreen should be a StatefulWidget to manage the ScrollController
+// and to ensure any lifecycle-based cleanup can be done in dispose().
 class MigrationScreen extends StatefulWidget {
   const MigrationScreen({super.key});
 
@@ -115,34 +34,47 @@ class MigrationScreen extends StatefulWidget {
   State<MigrationScreen> createState() => _MigrationScreenState();
 }
 
-class _MigrationScreenState extends State<MigrationScreen>
-    with WidgetsBindingObserver {
+class _MigrationScreenState extends State<MigrationScreen> {
+  // --- THIS IS THE FIX for Auto-Scrolling ---
+  // The ScrollController must be a state variable, created once.
+  late final ScrollController _logScrollController;
+
   @override
   void initState() {
     super.initState();
-    // Listen for app lifecycle events (like closing the window)
-    WidgetsBinding.instance.addObserver(this);
+    _logScrollController = ScrollController();
+
+    // Listen to the provider to know when to scroll.
+    final provider = context.read<MigrationProvider>();
+    provider.addListener(_scrollToBottom);
   }
 
   @override
   void dispose() {
-    // Clean up the observer and stop the backend process
-    WidgetsBinding.instance.removeObserver(this);
-    backendService.stop();
+    // Clean up the controller and the listener to prevent memory leaks.
+    final provider = context.read<MigrationProvider>();
+    provider.removeListener(_scrollToBottom);
+    _logScrollController.dispose();
     super.dispose();
   }
 
-  // This method is called when the app is about to close
-  @override
-  Future<void> didChangeAppLifecycleState(AppLifecycleState state) async {
-    if (state == AppLifecycleState.detached) {
-      backendService.stop();
-    }
+  // This method will be called whenever the provider's log messages change.
+  void _scrollToBottom() {
+    // Use a post-frame callback to ensure the list has been built before we scroll.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_logScrollController.hasClients) {
+        _logScrollController.animateTo(
+          _logScrollController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 250),
+          curve: Curves.easeOut,
+        );
+      }
+    });
   }
 
-  // The rest of the build logic is the same, but it's inside the State class now
   @override
   Widget build(BuildContext context) {
+    // Use context.watch to rebuild the UI when the provider notifies listeners.
     final provider = context.watch<MigrationProvider>();
 
     return Scaffold(
@@ -151,7 +83,6 @@ class _MigrationScreenState extends State<MigrationScreen>
         padding: const EdgeInsets.all(16.0),
         child: SingleChildScrollView(
           child: Column(
-            // <-- The content is no longer empty
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               _buildConnectionForm(context, provider),
@@ -159,7 +90,7 @@ class _MigrationScreenState extends State<MigrationScreen>
               ElevatedButton(
                 onPressed:
                     provider.status == MigrationStatus.running
-                        ? null
+                        ? null // Disable button while it's running
                         : () =>
                             context.read<MigrationProvider>().startMigration(),
                 style: ElevatedButton.styleFrom(
@@ -186,24 +117,23 @@ class _MigrationScreenState extends State<MigrationScreen>
                   color: Colors.black.withOpacity(0.2),
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: ListView.builder(
-                  itemCount: provider.logMessages.length,
-                  itemBuilder: (context, index) {
-                    // Make the list scroll to the bottom automatically
-                    final ScrollController scrollController =
-                        ScrollController();
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (scrollController.hasClients) {
-                        scrollController.jumpTo(
-                          scrollController.position.maxScrollExtent,
-                        );
-                      }
-                    });
-                    return Text(
-                      provider.logMessages[index],
-                      style: const TextStyle(fontFamily: 'monospace'),
-                    );
-                  },
+                child: Scrollbar(
+                  thumbVisibility: true,
+                  controller: _logScrollController,
+                  child: ListView.builder(
+                    controller:
+                        _logScrollController, // Assign the controller here
+                    itemCount: provider.logMessages.length,
+                    itemBuilder: (context, index) {
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2.0),
+                        child: Text(
+                          provider.logMessages[index],
+                          style: const TextStyle(fontFamily: 'monospace'),
+                        ),
+                      );
+                    },
+                  ),
                 ),
               ),
             ],
